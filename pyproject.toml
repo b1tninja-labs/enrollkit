@@ -41,9 +41,13 @@ classifiers = [
 # signeddata is ours (CMS) and reads the certs-only SignedData of an EST /cacerts response; it
 # resolves from the sibling checkout the same way.
 #
+# sigwire is ours and is the portfolio's strict signature-verification seam over cryptography
+# (sigwire[verify]); enrollkit.signature checks signature-based CMP protection through it rather
+# than carrying a second algorithm policy table. Sibling checkout for now, like the others.
+#
 # cryptography is admitted for cryptographic primitives only (signatures, MAC and key derivation
 # building blocks, AES). Nothing that parses a wire format may import it.
-dependencies = ["asn1core", "signeddata", "cryptography>=46.0.7"]
+dependencies = ["asn1core", "signeddata", "sigwire[verify]", "cryptography>=46.0.7"]
 
 [project.optional-dependencies]
 dev = [
@@ -81,7 +85,7 @@ include = ["/enrollkit/", "/tests/", "/docs/", "/README.md", "/ROADMAP.md", "/CH
 testpaths = ["tests"]
 # "../asn1core" resolves the codec from the sibling checkout in this workspace. It is not on an
 # index yet, so a standalone clone cannot run the suite until asn1core publishes.
-pythonpath = [".", "../asn1core", "../signeddata"]
+pythonpath = [".", "../asn1core", "../signeddata", "../sigwire"]
 asyncio_mode = "auto"
 addopts = "-ra"
 
@@ -129,7 +133,7 @@ indent-style = "space"
 [tool.mypy]
 python_version = "3.12"
 # Checked against asn1core's own annotations when the sibling checkout is present.
-mypy_path = "../asn1core:../signeddata"
+mypy_path = "../asn1core:../signeddata:../sigwire"
 warn_unused_ignores = true
 warn_redundant_casts = true
 no_implicit_optional = true

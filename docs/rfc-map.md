@@ -8,6 +8,10 @@
 | RFC 4211 | Proposed Standard | 2005-09 | 2026-11-05 |
 | RFC 7030 | Proposed Standard | 2013-10 | 2026-11-05 |
 | RFC 9483 | Proposed Standard | 2023-11 | 2026-11-13 |
+| RFC 5754 | Proposed Standard, current; updates RFC 3370; 2 verified editorial errata (2693, 4846), neither on the parameter rules used for signature protection | 2010-01 | 2026-11-13 (rfclib mirror, fallback) |
+| RFC 4055 | Proposed Standard, current; RSASSA-PSS-params (sec. 3.1); 2 verified editorial errata (1468, 1676) | 2005-06 | 2026-11-13 (rfclib mirror, fallback) |
+| RFC 4056 | Proposed Standard, current; RSASSA-PSS in CMS (the hash and saltLength rules); 1 verified editorial erratum (7280) | 2005-06 | 2026-11-13 (rfclib mirror, fallback) |
+| RFC 8419 | Proposed Standard, current; EdDSA identifiers, parameters absent; 1 verified erratum (5869, sec. 2.3, a hash OID name) | 2018-08 | 2026-11-13 (rfclib mirror, fallback) |
 | RFC 9045 | Proposed Standard | 2021-06 | 2026-11-13 |
 | RFC 8951 | Proposed Standard | 2020-11 | 2026-11-13 |
 | RFC 9908 | Proposed Standard | 2026-01 | 2026-11-13 |

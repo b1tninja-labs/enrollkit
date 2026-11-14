@@ -36,6 +36,17 @@ One engine, three drives, never parallel implementations:
   loop works instead of deadlocking.
 - **callback** -- plain callables, no third-party promise type.
 
+## Signature verification goes through sigwire
+
+`enrollkit.signature` checks signature-based CMP protection (RFC 9810 sec. 5.1.3.3) through
+`sigwire[verify]`, a sibling dependency. The standard library has no RSA, ECDSA or EdDSA, and
+`cryptography` alone would leave this project holding its own algorithm policy table (which RSA
+sizes, which curves, which hashes) beside the one sigwire already keeps for signeddata and the other
+verifiers, so two libraries would disagree about what a "valid" signature is. Signing uses
+`cryptography` private keys directly, which sigwire does not do (it is verify-only by design).
+Trust in the signing certificate is not decided here; the caller passes a callable (pkix is the
+library for it).
+
 ## Naming
 
 One string everywhere: the distribution, the import and the console script. A name that

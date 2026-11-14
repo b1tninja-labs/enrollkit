@@ -1,8 +1,8 @@
 """PKIMessage protection with a shared secret: PBM, PBMAC1 and AES-GMAC (RFC 9810 sec. 5.1.3.1).
 
 ``protect`` and ``verify_protection`` apply and check it on a ``PkiMessage``. Signature protection
-(sec. 5.1.3.3) is not built and raises ``NotImplementedError`` rather than passing: see the
-``protection.signature`` row in ROADMAP.md.
+(sec. 5.1.3.3) is :mod:`enrollkit.signature`; here it raises ``NotImplementedError`` rather than
+passing, because a shared secret cannot check a signature (row ``protection.signature``).
 """
 
 from __future__ import annotations
@@ -511,7 +511,8 @@ def _read_shared_secret_algorithm(
         raise ProtectionError(str(error)) from error
     raise NotImplementedError(
         f"protectionAlg {oid} is not a shared-secret MAC; signature protection "
-        "(RFC 9810 sec. 5.1.3.3) is the protection.signature row"
+        "(RFC 9810 sec. 5.1.3.3, row protection.signature) is checked by "
+        "enrollkit.signature.verify_signature_protection"
     )
 
 
