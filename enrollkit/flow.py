@@ -113,6 +113,7 @@ class IrCrExchange:
         self.statuses: tuple[int, ...] = ()
         self._header = request_header
         self._last_sender_nonce = request_header.sender_nonce
+        self._delayed_nonce: bytes | None = None
         self._granted = False
         self.pending_ids: tuple[int, ...] = ()
         self.check_after: int | None = None
@@ -131,6 +132,7 @@ class IrCrExchange:
         """Record that a certConf went out (owed once the state is NEEDS_CONFIRM)."""
         self._require(ExchangeState.NEEDS_CONFIRM, "confirm_sent")
         self._last_sender_nonce = sender_nonce
+        self._delayed_nonce = None  # the pkiConf answers the certConf, not the delayed request
         self.state = ExchangeState.AWAITING_PKICONF
 
     def poll_sent(self, sender_nonce: bytes | None = None, *, now: float | None = None) -> None:
@@ -147,6 +149,9 @@ class IrCrExchange:
                 f"a pollReq {self._next_poll_at - now:.0f} seconds before checkAfter allows"
             )
         self._last_sender_nonce = sender_nonce
+        # RFC 9483 sec. 3.5 and 4.4: the final response may carry the nonce of the request whose
+        # response was delayed instead of the last pollReq's
+        self._delayed_nonce = self._header.sender_nonce
         self._next_poll_at = None
         self.state = ExchangeState.AWAITING_RESPONSE
 
@@ -160,30 +165,58 @@ class IrCrExchange:
         self._require(ExchangeState.WAITING, "poll_request_ids")
         return self.pending_ids
 
-    def receive(self, message: PkiMessage, *, now: float | None = None) -> ExchangeState:
+    def receive(
+        self,
+        message: PkiMessage,
+        *,
+        now: float | None = None,
+        protection_verified: bool = False,
+    ) -> ExchangeState:
         """Feed one received message and return the new state.
 
         ``now`` is the receive time in seconds; it is used only to enforce ``checkAfter`` on the
         next ``poll_sent``.
+
+        ``protection_verified`` is the caller's statement that it validated the message's
+        protection (``verify_protection``, or ``verify_with_extra_certs`` with a path validation
+        and the caller's authorisation decision). This object holds no credentials and cannot do
+        it, but RFC 9483 sec. 3.5 requires it: "Messages without protection MUST be rejected
+        except for error messages" and "messages with an invalid protection MUST be rejected". So
+        the default refuses, and the one message accepted unverified is an ``error``, which can
+        only fail the exchange: a "waiting" error starts a poll only when verified.
+
+        The recipNonce is required too (RFC 9483 sec. 3.5: "the recipNonce MUST be present and
+        MUST equal the senderNonce of the previous message or equal the senderNonce of the most
+        recent request message for which the response was delayed"). A response is never the first
+        message of an operation. After a poll the original request's senderNonce is accepted as
+        well as that of the last pollReq.
         """
         if self.state not in {ExchangeState.AWAITING_RESPONSE, ExchangeState.AWAITING_PKICONF}:
             raise ExchangeError(f"no message is expected in state {self.state.value}")
         header = message.header
+        name = message.body_name
+        if not protection_verified and name != "error":
+            raise ExchangeError(
+                "the message's protection was not verified (RFC 9483 sec. 3.5: messages without "
+                "valid protection MUST be rejected except for error messages)"
+            )
         try:
             check_transaction_echo(self._header, header)
         except HeaderError as error:
             raise ExchangeError(str(error)) from error
         if self._header.transaction_id is not None and header.transaction_id is None:
             raise ExchangeError("response omits the transactionID")
-        if header.recip_nonce is not None and header.recip_nonce != self._last_sender_nonce:
+        if header.recip_nonce is None:
+            raise ExchangeError("recipNonce is absent (RFC 9483 sec. 3.5: it MUST be present)")
+        expected = {n for n in (self._last_sender_nonce, self._delayed_nonce) if n is not None}
+        if header.recip_nonce not in expected:
             raise ExchangeError("recipNonce does not echo our senderNonce")
-        name = message.body_name
         if name == "error":
             try:
                 waiting = read_error(message).status_info.status == PKI_STATUS_WAITING
             except MessageError:
                 waiting = False  # an unreadable error still ends the transaction
-            if waiting and self.state is ExchangeState.AWAITING_RESPONSE:
+            if waiting and protection_verified and self.state is ExchangeState.AWAITING_RESPONSE:
                 # RFC 9810 sec. 5.3.21 para 4: poll; ErrorMsgContent has no certReqId, so the
                 # pollReq names the whole response with -1 (sec. 5.3.22 item 1).
                 self.pending_ids = (POLL_ALL,)

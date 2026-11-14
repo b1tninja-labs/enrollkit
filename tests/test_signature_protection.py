@@ -298,7 +298,7 @@ def test_unsupported_keys_and_options_are_refused_before_signing(keys):
 
 
 def make_certificate(
-    subject_key, issuer_key, name, issuer_name, *, digital_signature=True, ca=False
+    subject_key, issuer_key, name, issuer_name, *, digital_signature=True, ca=False, ski=False
 ):
     builder = (
         x509.CertificateBuilder()
@@ -324,6 +324,10 @@ def make_certificate(
                 decipher_only=False,
             ),
             critical=True,
+        )
+    if ski:
+        builder = builder.add_extension(
+            x509.SubjectKeyIdentifier.from_public_key(subject_key.public_key()), critical=False
         )
     cert = builder.sign(issuer_key, hashes.SHA256())
     return cert.public_bytes(serialization.Encoding.DER)
@@ -412,3 +416,67 @@ def test_sender_must_match_the_subject_of_the_protection_certificate(keys):
     signed_dns = sign_protection(dns, leaf_key, hash_name="sha384", extra_certs=[leaf])
     with pytest.raises(ProtectionError, match="sender"):
         verify_with_extra_certs(signed_dns, accept)
+
+
+@pytest.mark.parametrize(
+    "answer",
+    [False, 0, "", "no", (), b"", object()],
+    ids=["False", "0", "empty-str", "str", "tuple", "bytes", "object"],
+)
+def test_trust_must_not_answer_with_a_refusal_value(keys, answer):
+    """C1 finding 8: a predicate-style ``trust`` that returns False refused nothing.
+
+    The callable accepts by returning ``None`` (the raise-to-refuse style) or exactly ``True``;
+    any other value, a False above all, is a refusal, as ``tlswire``'s authenticators treat theirs.
+    """
+    ca_key, leaf_key = keys["p256"], keys["p384"]
+    leaf = make_certificate(leaf_key, ca_key, "device-1", "ca")
+    signed = sign_protection(request(), leaf_key, hash_name="sha384", extra_certs=[leaf])
+    with pytest.raises(ProtectionError, match="not trusted"):
+        verify_with_extra_certs(signed, lambda _certificate, _chain: answer)
+    assert verify_with_extra_certs(signed, lambda _certificate, _chain: True).scheme == "ecdsa"
+    assert verify_with_extra_certs(signed, lambda _certificate, _chain: None).scheme == "ecdsa"
+
+
+def with_sender_kid(msg, kid):
+    header = msg.header
+    header_der = build_header(
+        pvno=header.pvno,
+        sender=header.sender,
+        recipient=header.recipient,
+        message_time=header.message_time,
+        sender_kid=kid,
+        transaction_id=header.transaction_id,
+        sender_nonce=header.sender_nonce,
+    )
+    return parse(_der.sequence(header_der, msg.body_raw))
+
+
+def test_sender_kid_must_be_the_protection_certificates_subject_key_identifier(keys):
+    """C1 finding 8, RFC 9483 sec. 3.1 (PKIHeader table): "For signature-based protection, MUST be
+    used and contain the value of the SubjectKeyIdentifier if present in the CMP protection
+    certificate", and sec. 3.5: "If present, the senderKID MUST identify the key material needed
+    for verifying the message protection".
+    """
+    ca_key, leaf_key = keys["p256"], keys["p384"]
+    leaf = make_certificate(leaf_key, ca_key, "device-1", "ca", ski=True)
+    ski = x509.SubjectKeyIdentifier.from_public_key(leaf_key.public_key()).digest
+
+    def signed(kid):
+        message = with_sender_kid(request(), kid)
+        return sign_protection(message, leaf_key, hash_name="sha384", extra_certs=[leaf])
+
+    assert verify_with_extra_certs(signed(ski), accept).scheme == "ecdsa"
+    with pytest.raises(ProtectionError, match="senderKID"):
+        verify_with_extra_certs(signed(b"device-1"), accept)  # names some other key
+    with pytest.raises(ProtectionError, match="senderKID"):
+        verify_with_extra_certs(signed(None), accept)  # MUST be used when the certificate has one
+    # a deployment that does not follow the profile can opt out, as for the sender
+    assert verify_with_extra_certs(signed(None), accept, require_sender_kid=False).scheme == "ecdsa"
+    # a certificate with no SubjectKeyIdentifier leaves nothing to compare with
+    plain = make_certificate(leaf_key, ca_key, "device-1", "ca")
+    for kid in (None, b"device-1"):
+        message = sign_protection(
+            with_sender_kid(request(), kid), leaf_key, hash_name="sha384", extra_certs=[plain]
+        )
+        assert verify_with_extra_certs(message, accept).scheme == "ecdsa"

@@ -35,7 +35,7 @@ from typing import TYPE_CHECKING
 import asn1core
 import asn1core.keys
 from asn1core import Asn1Error, Node, TagClass, check_integer, decode, decode_oid
-from asn1core.extensions import parse_key_usage
+from asn1core.extensions import parse_key_usage, parse_subject_key_identifier
 from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives.asymmetric import ec, ed448, ed25519, padding, rsa
 from cryptography.hazmat.primitives.asymmetric.types import PrivateKeyTypes
@@ -91,6 +91,7 @@ _CURVES = {
     "1.3.132.0.35": "P-521",
 }
 _KEY_USAGE = "2.5.29.15"
+_SUBJECT_KEY_IDENTIFIER = "2.5.29.14"
 _SEQUENCE = 16
 _DIRECTORY_NAME = 4
 _CONTEXT = TagClass.context
@@ -421,37 +422,50 @@ def protection_certificate(msg: PkiMessage) -> bytes:
 
 def verify_with_extra_certs(
     msg: PkiMessage,
-    trust: Callable[[bytes, tuple[bytes, ...]], None],
+    trust: Callable[[bytes, tuple[bytes, ...]], bool | None],
     *,
     policy: Policy | None = None,
     require_sender_match: bool = True,
+    require_sender_kid: bool = True,
 ) -> SigningAlgorithm:
     """Verify signature protection with the protection certificate carried in ``extraCerts``.
 
     The first certificate is the CMP protection certificate and the rest its chain (RFC 9483
     sec. 3.3). ``trust(certificate, chain)`` is the caller's path validation from a trust anchor
     and its authorisation decision (RFC 9483 sec. 4.1.5 asks for both, and a self-signed
-    certificate is never trusted for being included); it returns when it accepts and raises
-    anything to refuse, which this function turns into ``ProtectionError`` without touching the
-    signature. Then the keyUsage extension, when the certificate has one, must assert
-    digitalSignature (the same section), the header's ``sender`` must be a directoryName equal to
-    the certificate's subject (RFC 9483 sec. 3.5: "the sender field MUST match the subject of the
-    CMP protection certificate"; a Name comparison under RFC 5280 sec. 7.1, so a sender that is
-    not a directoryName never matches), and the signature is checked under the certificate's key.
-    ``require_sender_match=False`` skips only the sender check, for a deployment that binds the
-    sender some other way; the ``trust`` callable never sees the message, so by itself it cannot.
-    ``pkix`` is the library that does the path validation; this one does not depend on it.
+    certificate is never trusted for being included); it accepts by returning ``None`` or exactly
+    ``True`` and refuses by raising anything or by returning anything else (a predicate that
+    returns ``False`` refuses, as ``tlswire``'s authenticators treat theirs), which this function
+    turns into ``ProtectionError`` without touching the signature. Then the keyUsage extension,
+    when the certificate has one, must assert digitalSignature (the same section), the header's
+    ``sender`` must be a directoryName equal to the certificate's subject (RFC 9483 sec. 3.5: "the
+    sender field MUST match the subject of the CMP protection certificate"; a Name comparison under
+    RFC 5280 sec. 7.1, so a sender that is not a directoryName never matches), the header's
+    ``senderKID`` must be the certificate's SubjectKeyIdentifier when it has one (RFC 9483 sec. 3.1,
+    the PKIHeader table: "For signature-based protection, MUST be used and contain the value of
+    the SubjectKeyIdentifier if present in the CMP protection certificate"), and the signature is
+    checked under the certificate's key. ``require_sender_match=False`` skips only the sender check
+    and ``require_sender_kid=False`` only the senderKID check (RFC 9810 sec. 5.1.1 asks for a
+    senderKID only with SHOULD, so a generic CMP peer may omit it); the ``trust`` callable never
+    sees the message, so by itself it cannot make either. ``pkix`` is the library that does the
+    path validation; this one does not depend on it.
 
     Raises:
         ProtectionError: no certificate, a refusal by ``trust``, a certificate that cannot sign,
-            or anything ``verify_signature_protection`` raises.
+            a sender or senderKID that does not match it, or anything
+            ``verify_signature_protection`` raises.
     """
     certificate = protection_certificate(msg)
     chain = msg.extra_certs[1:]
     try:
-        trust(certificate, chain)
+        answer = trust(certificate, chain)
     except Exception as error:
         raise ProtectionError(f"the protection certificate is not trusted: {error}") from error
+    if answer is not None and answer is not True:
+        raise ProtectionError(
+            f"the protection certificate is not trusted: trust returned {answer!r}, "
+            "and only None or True accepts"
+        )
     try:
         parsed = asn1core.parse_certificate(certificate, der=False)
         usage = parsed.extension(_KEY_USAGE)
@@ -460,6 +474,16 @@ def verify_with_extra_certs(
         if require_sender_match and not _sender_is_subject(msg.header.sender, parsed.subject):
             raise ProtectionError(
                 "the header's sender is not the subject of the protection certificate (RFC 9483 sec. 3.5)"
+            )
+        key_id = parsed.extension(_SUBJECT_KEY_IDENTIFIER)
+        if (
+            require_sender_kid
+            and key_id is not None
+            and msg.header.sender_kid != parse_subject_key_identifier(key_id.value)
+        ):
+            raise ProtectionError(
+                "the header's senderKID is not the protection certificate's "
+                "SubjectKeyIdentifier (RFC 9483 sec. 3.1)"
             )
     except (Asn1Error, ValueError) as error:
         raise ProtectionError(f"the protection certificate cannot be read: {error}") from error

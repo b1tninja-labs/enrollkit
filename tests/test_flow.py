@@ -11,6 +11,7 @@ from __future__ import annotations
 import pytest
 from test_pkiheader import ALG, NAME, NONCE, NULL_DN, TXID, integer, tlv
 
+from enrollkit import flow
 from enrollkit.bodies import (
     PKI_STATUS_WAITING,
     POLL_ALL,
@@ -21,7 +22,7 @@ from enrollkit.bodies import (
     poll_req_content,
     read_poll_req,
 )
-from enrollkit.flow import ExchangeError, ExchangeState, IrCrExchange
+from enrollkit.flow import ExchangeError, ExchangeState
 from enrollkit.messages import (
     CMP_2000,
     MessageError,
@@ -33,6 +34,18 @@ from enrollkit.messages import (
 )
 
 SERVER_NONCE = bytes(range(64, 80))
+
+
+class IrCrExchange(flow.IrCrExchange):
+    """The exchange as a caller uses it after verifying every message's protection.
+
+    The tests that use this class are about the state machine, so they stand in for the caller that
+    already ran ``verify_protection`` or ``verify_with_extra_certs``. The tests about what the
+    exchange does with a message whose protection nobody verified use ``flow.IrCrExchange``.
+    """
+
+    def receive(self, message, *, now=None, protection_verified=True):
+        return super().receive(message, now=now, protection_verified=protection_verified)
 
 
 def request_header(**over):
@@ -185,3 +198,112 @@ def test_a_pollrep_must_answer_a_pollreq_and_be_well_formed():
         ex.receive(reply("pollRep", b"0\x00"))
     with pytest.raises(ExchangeError):
         ex.receive(reply("pollRep", b"0\x03\x02\x01\x00"))
+
+
+def unprotected(body, content, *, recip_nonce=NONCE):
+    header = build_header(
+        pvno=CMP_2000,
+        sender=NAME,
+        recipient=NULL_DN,
+        transaction_id=TXID,
+        sender_nonce=SERVER_NONCE,
+        recip_nonce=recip_nonce,
+    )
+    return parse(build_message(header, body, content))
+
+
+def test_a_response_without_recipnonce_is_refused():
+    """C1 finding 7, RFC 9483 sec. 3.5: "the recipNonce MUST be present and MUST equal the senderNonce".
+
+    A response is never the first message of an operation, so an absent recipNonce is a refusal
+    and no state change, whether the body is an ip, a pollRep, a pkiconf or an error.
+    """
+    ic = general_info_implicit_confirm()
+    for kind, body, content in (
+        ("ip", "ip", cert_rep(0)),
+        ("error", "error", tlv(0x30, tlv(0x30, integer(2)))),
+    ):
+        ex = flow.IrCrExchange("ir", request_header(general_info=[ic]), implicit_confirm=True)
+        ex.request_sent()
+        with pytest.raises(ExchangeError, match="recipNonce"):
+            ex.receive(reply(body, content, recip_nonce=None, info=[ic]), protection_verified=True)
+        assert ex.state is ExchangeState.AWAITING_RESPONSE, kind
+    ex = flow.IrCrExchange("ir", request_header())
+    ex.request_sent()
+    assert ex.receive(reply("ip", cert_rep(0)), protection_verified=True) is (
+        ExchangeState.NEEDS_CONFIRM
+    )
+    ex.confirm_sent(sender_nonce=b"\x07" * 16)
+    with pytest.raises(ExchangeError, match="recipNonce"):
+        ex.receive(reply("pkiconf", b"\x05\x00", recip_nonce=None), protection_verified=True)
+
+
+def test_a_message_whose_protection_was_not_verified_is_refused():
+    """C1 finding 7, RFC 9483 sec. 3.5: "Messages without protection MUST be rejected except for
+    error messages", and "messages with an invalid protection MUST be rejected".
+
+    ``receive`` cannot verify protection, since that needs the caller's credentials, so it takes
+    the caller's word and defaults to refusing: a transaction cannot reach DONE on a message
+    whose protection nobody checked (the old poc fed it eight octets of filler).
+    """
+    ic = general_info_implicit_confirm()
+    ex = flow.IrCrExchange("ir", request_header(general_info=[ic]), implicit_confirm=True)
+    ex.request_sent()
+    with pytest.raises(ExchangeError, match="protection"):
+        ex.receive(reply("ip", cert_rep(0), info=[ic]))  # filler protection, not verified
+    with pytest.raises(ExchangeError, match="protection"):
+        ex.receive(reply("ip", cert_rep(0), info=[ic]), protection_verified=False)
+    assert ex.state is ExchangeState.AWAITING_RESPONSE
+    assert ex.receive(reply("ip", cert_rep(0), info=[ic]), protection_verified=True) is (
+        ExchangeState.DONE
+    )
+
+
+def test_an_unprotected_error_may_end_the_transaction_but_never_start_a_poll():
+    """RFC 9483 sec. 3.5 excepts error messages from the protection rule (sec. 3.6.4), so one may
+    fail the exchange; a "waiting" status is a promise of a result and is believed only when
+    verified.
+    """
+    refusal = error_content(pki_status_info(2))
+    ex = flow.IrCrExchange("ir", request_header())
+    ex.request_sent()
+    assert ex.receive(unprotected("error", refusal)) is ExchangeState.FAILED
+    waiting = error_content(pki_status_info(PKI_STATUS_WAITING))
+    ex = flow.IrCrExchange("ir", request_header())
+    ex.request_sent()
+    assert ex.receive(unprotected("error", waiting)) is ExchangeState.FAILED
+    ex = flow.IrCrExchange("ir", request_header())
+    ex.request_sent()
+    assert ex.receive(unprotected("error", waiting), protection_verified=True) is (
+        ExchangeState.WAITING
+    )
+    ex = flow.IrCrExchange("ir", request_header())
+    ex.request_sent()
+    with pytest.raises(ExchangeError, match="protection"):
+        ex.receive(unprotected("ip", cert_rep(0)))
+
+
+def test_the_final_response_after_polling_may_echo_the_original_request_nonce():
+    """RFC 9483 sec. 3.5 and sec. 4.4: after delayed delivery the recipNonce may equal the
+    senderNonce of the request whose response was delayed, as well as that of the last pollReq.
+    """
+    for echoed in (NONCE, b"\x05" * 16):
+        ex = IrCrExchange("ir", request_header())
+        ex.request_sent()
+        assert ex.receive(reply("ip", cert_rep(3))) is ExchangeState.WAITING
+        ex.poll_sent(sender_nonce=b"\x05" * 16)
+        done = reply("ip", cert_rep(0), recip_nonce=echoed)
+        assert ex.receive(done) is ExchangeState.NEEDS_CONFIRM
+    ex = IrCrExchange("ir", request_header())
+    ex.request_sent()
+    assert ex.receive(reply("ip", cert_rep(3))) is ExchangeState.WAITING
+    ex.poll_sent(sender_nonce=b"\x05" * 16)
+    with pytest.raises(ExchangeError, match="recipNonce"):
+        ex.receive(reply("ip", cert_rep(0), recip_nonce=b"\x06" * 16))
+    # without any delay, the original nonce is the only one there is, and a stale one is refused
+    ex = IrCrExchange("ir", request_header())
+    ex.request_sent()
+    assert ex.receive(reply("ip", cert_rep(0))) is ExchangeState.NEEDS_CONFIRM
+    ex.confirm_sent(sender_nonce=b"\x07" * 16)
+    with pytest.raises(ExchangeError, match="recipNonce"):
+        ex.receive(reply("pkiconf", b"\x05\x00", recip_nonce=NONCE))
