@@ -1,8 +1,11 @@
 """PKIMessage protection with a shared secret: PBM, PBMAC1 and AES-GMAC (RFC 9810 sec. 5.1.3.1).
 
 ``protect`` and ``verify_protection`` apply and check it on a ``PkiMessage``. Signature protection
-(sec. 5.1.3.3) is :mod:`enrollkit.signature`; here it raises ``NotImplementedError`` rather than
-passing, because a shared secret cannot check a signature (row ``protection.signature``).
+(sec. 5.1.3.3) is :mod:`enrollkit.signature`; here it raises ``ProtectionError`` rather than
+passing, because a shared secret cannot check a signature (row ``protection.signature``). Any
+``protectionAlg`` outside the shared-secret set, a signature algorithm or an OID nobody knows, is
+that same ``ProtectionError``: the header is the sender's, so the library's own error is the only
+one a caller needs to catch.
 """
 
 from __future__ import annotations
@@ -65,8 +68,12 @@ MIN_ITERATIONS = 100  # RFC 4211 sec. 4.4, kept by RFC 9045 sec. 4.3: "MUST be a
 MAX_ITERATIONS = 10_000_000
 # What ``verify_protection`` accepts from a header by default. A verifier that obeys the header's
 # count lets any sender make it spend that much CPU before a single bit is authenticated (PBM at
-# 2,000,000 iterations measured 2.2 s), so the caller passes ``max_iterations`` for more.
-DEFAULT_VERIFY_ITERATIONS = 1_000_000
+# 2,000,000 iterations measured 2.2 s, and at the earlier default of 1,000,000 0.45 to 0.58 s per
+# message; PBMAC1 0.2 to 0.4 s), so the caller passes ``max_iterations`` for more. Basis for the
+# figure: RFC 9045 sec. 4.3 asks for "typically at least 10,000", and RFC 8018 sec. 4.2 quotes
+# FIPS SP 800-132, a minimum of 1,000 and 10,000,000 only for "especially critical keys"; neither
+# gives a ceiling, so this is policy: ten times the RFC 9045 figure, 0.05 s on the measuring host.
+DEFAULT_VERIFY_ITERATIONS = 100_000
 _SALT_ADVISED = 8  # RFC 4211 sec. 4.4: the salt SHOULD be at least 8 octets
 
 _SHA256_OID = "2.16.840.1.101.3.4.2.1"  # RFC 9045 sec. 4.2: the MUST one-way function
@@ -518,7 +525,7 @@ def _read_shared_secret_algorithm(
             return read_gmac_algorithm(algorithm)
     except PbmError as error:
         raise ProtectionError(str(error)) from error
-    raise NotImplementedError(
+    raise ProtectionError(
         f"protectionAlg {oid} is not a shared-secret MAC; signature protection "
         "(RFC 9810 sec. 5.1.3.3, row protection.signature) is checked by "
         "enrollkit.signature.verify_signature_protection"
@@ -636,22 +643,21 @@ def verify_protection(
     algorithm is read from ``protectionAlg``: id-PasswordBasedMac (also with an AES-GMAC MAC),
     id-PBMAC1, or an AES-GMAC identifier, where ``secret`` is the AES key. Nothing is tolerated
     that sec. 5.1.1 forbids: protection without ``protectionAlg``, or the reverse, is refused.
-    A signature algorithm raises ``NotImplementedError`` (row ``protection.signature``), never a
-    silent pass. This does not judge the rest of the header; ``messages.check_header_9483`` does.
+    A signature algorithm, or any other OID outside that set, raises ``ProtectionError`` (row
+    ``protection.signature``), never a silent pass and never ``NotImplementedError``. This does not judge the rest of the header; ``messages.check_header_9483`` does.
 
     The salt, count and key length are read from the header before anything is authenticated, so
     they are policy here and not the sender's choice. A PBMAC1 ``keyLength`` must equal
     ``pbmac1_key_length`` if the caller gives one, else the output size of the HMAC named as the
     message authentication scheme (RFC 9579 sec. 5), and is refused below ``min_key_length``
-    (16 octets) either way. An ``iterationCount`` above ``max_iterations`` (1,000,000 by default;
-    PBM at 2,000,000 takes 2.2 s) is refused without computing anything.
+    (16 octets) either way. An ``iterationCount`` above ``max_iterations`` (100,000 by default, about
+    0.05 s; PBM at 1,000,000 takes 0.5 s and at 2,000,000 2.2 s) is refused without computing anything.
 
     Raises:
         ProtectionError: no protection, a mismatch between protection and protectionAlg, an
             algorithm outside the shared-secret set, parameters outside policy (the iteration
             count above ``max_iterations``, a PBMAC1 keyLength other than the one required or
             below ``min_key_length``), or a wrong MAC.
-        NotImplementedError: a signature-based protectionAlg.
     """
     algorithm = msg.header.protection_alg
     if msg.protection is None:

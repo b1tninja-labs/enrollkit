@@ -422,7 +422,7 @@ def protection_certificate(msg: PkiMessage) -> bytes:
 
 def verify_with_extra_certs(
     msg: PkiMessage,
-    trust: Callable[[bytes, tuple[bytes, ...]], bool | None],
+    trust: Callable[[bytes, tuple[bytes, ...]], bool],
     *,
     policy: Policy | None = None,
     require_sender_match: bool = True,
@@ -433,10 +433,11 @@ def verify_with_extra_certs(
     The first certificate is the CMP protection certificate and the rest its chain (RFC 9483
     sec. 3.3). ``trust(certificate, chain)`` is the caller's path validation from a trust anchor
     and its authorisation decision (RFC 9483 sec. 4.1.5 asks for both, and a self-signed
-    certificate is never trusted for being included); it accepts by returning ``None`` or exactly
-    ``True`` and refuses by raising anything or by returning anything else (a predicate that
-    returns ``False`` refuses, as ``tlswire``'s authenticators treat theirs), which this function
-    turns into ``ProtectionError`` without touching the signature. Then the keyUsage extension,
+    certificate is never trusted for being included); it accepts by returning exactly ``True`` and
+    refuses by raising anything or by returning anything else, ``None`` and ``False`` included (a
+    lookup-shaped callable answers ``None`` for "not found", and ``tlswire``'s authenticators treat
+    theirs the same way), which this function turns into ``ProtectionError`` without touching the
+    signature. Then the keyUsage extension,
     when the certificate has one, must assert digitalSignature (the same section), the header's
     ``sender`` must be a directoryName equal to the certificate's subject (RFC 9483 sec. 3.5: "the
     sender field MUST match the subject of the CMP protection certificate"; a Name comparison under
@@ -461,10 +462,10 @@ def verify_with_extra_certs(
         answer = trust(certificate, chain)
     except Exception as error:
         raise ProtectionError(f"the protection certificate is not trusted: {error}") from error
-    if answer is not None and answer is not True:
+    if answer is not True:
         raise ProtectionError(
             f"the protection certificate is not trusted: trust returned {answer!r}, "
-            "and only None or True accepts"
+            "and only True accepts"
         )
     try:
         parsed = asn1core.parse_certificate(certificate, der=False)

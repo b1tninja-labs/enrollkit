@@ -240,5 +240,32 @@ def test_verify_protection_never_passes_a_signature_algorithm():
     message = parse(
         _der.sequence(header, cr().body_raw, _der.context(0, _der.bit_string(b"\x01" * 64)))
     )
-    with pytest.raises(NotImplementedError, match=r"protection.signature"):
+    with pytest.raises(ProtectionError, match=r"protection.signature"):
         verify_protection(message, SECRET)
+
+
+def test_c1_finding_3_an_unknown_protection_algorithm_is_the_librarys_own_error():
+    """Round-14 C1 finding 3: any protectionAlg OID outside the set raised NotImplementedError.
+
+    The header is the sender's, so an OID nobody knows must reach a caller that catches only
+    ``ProtectionError``; ``protect`` has the same path for a header that already names one.
+    """
+    from enrollkit.messages import build_header
+
+    for oid in ("1.2.3.4.5", "1.2.840.113549.1.1.11", "2.16.840.1.101.3.4.2.1"):
+        algorithm = _der.sequence(_der.oid(oid), _der.null())
+        header = build_header(
+            pvno=CMP_2000,
+            sender=cr().header.sender,
+            recipient=cr().header.recipient,
+            protection_alg=algorithm,
+            transaction_id=TXID,
+            sender_nonce=NONCE,
+        )
+        message = parse(
+            _der.sequence(header, cr().body_raw, _der.context(0, _der.bit_string(b"\x01" * 32)))
+        )
+        with pytest.raises(ProtectionError, match=oid.replace(".", r"\.")):
+            verify_protection(message, SECRET)
+        with pytest.raises(ProtectionError):
+            protect(message, SECRET)

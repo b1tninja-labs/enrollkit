@@ -38,6 +38,7 @@ if TYPE_CHECKING:
     EnrollmentResult = Any  # placeholder: give it a real type in the milestone that needs it
 
 __all__ = [
+    "DEFAULT_MAX_CHECK_AFTER",
     "PKI_STATUS_ACCEPTED",
     "PKI_STATUS_GRANTED_WITH_MODS",
     "PKI_STATUS_REJECTION",
@@ -74,6 +75,10 @@ async def poll_until_ready(endpoint: str, transaction: bytes, budget: Budget) ->
 # PKIStatus values, RFC 9810 sec. 5.2.3, are defined in ``bodies`` and re-exported here.
 
 
+DEFAULT_MAX_CHECK_AFTER = 30 * 24 * 3600
+"""The longest ``checkAfter`` an exchange obeys by default: 30 days, in seconds (policy, not RFC)."""
+
+
 class ExchangeError(Exception):
     """A message arrived that the exchange's current state, or RFC 9810, does not allow."""
 
@@ -102,11 +107,25 @@ class IrCrExchange:
 
     ``implicit_confirm`` records that the request asked for implicitConfirm (RFC 9810 sec.
     5.1.1.1); the certConf is then skipped only when the response header grants it.
+
+    ``max_check_after`` bounds the ``checkAfter`` a pollRep may ask for, in seconds (30 days by
+    default). RFC 9810 sec. 5.3.22 item 3 says only that the value "can vary greatly", so the
+    ceiling is the caller's policy; a pollRep above it is an ``ExchangeError`` and changes nothing.
     """
 
-    def __init__(self, kind: str, request_header: PkiHeader, *, implicit_confirm: bool = False):
+    def __init__(
+        self,
+        kind: str,
+        request_header: PkiHeader,
+        *,
+        implicit_confirm: bool = False,
+        max_check_after: int = DEFAULT_MAX_CHECK_AFTER,
+    ):
         if kind not in {"ir", "cr"}:
             raise ValueError("kind must be 'ir' or 'cr'")
+        if max_check_after < 0:
+            raise ValueError("max_check_after is a number of seconds and cannot be negative")
+        self.max_check_after = max_check_after
         self.kind = kind
         self.state = ExchangeState.NEW
         self.implicit_confirm = implicit_confirm
@@ -238,7 +257,15 @@ class IrCrExchange:
                 raise ExchangeError(str(error)) from error
             if not entries:
                 raise ExchangeError("a pollRep with no entry")
-            self.check_after = max(entry.check_after for entry in entries)
+            wait = max(entry.check_after for entry in entries)
+            if wait > self.max_check_after:
+                # RFC 9810 sec. 5.3.22 item 3 names no ceiling ("the checkAfter time can vary
+                # greatly"), so this is the caller's policy; nothing changed before this point.
+                raise ExchangeError(
+                    f"checkAfter of {wait if wait < 10**18 else 'more than 10**18'} seconds is above "
+                    f"this exchange's limit of {self.max_check_after}"
+                )
+            self.check_after = wait
             self._next_poll_at = None if now is None else now + self.check_after
             self.state = ExchangeState.WAITING
             return self.state

@@ -135,7 +135,7 @@ def test_signature_protection_round_trip(keys, name, hash_name, pss):
         ).protection
         == signed.protection
     )
-    with pytest.raises(NotImplementedError, match=r"protection.signature"):
+    with pytest.raises(ProtectionError, match=r"protection.signature"):
         verify_protection(signed, b"x" * 32)
 
 
@@ -335,6 +335,7 @@ def make_certificate(
 
 def accept(_certificate, _chain):
     """A ``trust`` callable that accepts everything: the tests below are about what follows it."""
+    return True
 
 
 def test_verify_with_extra_certs_uses_the_first_certificate_after_the_callers_trust_decision(keys):
@@ -348,6 +349,7 @@ def test_verify_with_extra_certs_uses_the_first_certificate_after_the_callers_tr
 
     def trust(certificate, chain):
         seen.append((certificate, chain))
+        return True
 
     scheme = verify_with_extra_certs(signed, trust)
     assert scheme.scheme == "ecdsa"
@@ -420,14 +422,17 @@ def test_sender_must_match_the_subject_of_the_protection_certificate(keys):
 
 @pytest.mark.parametrize(
     "answer",
-    [False, 0, "", "no", (), b"", object()],
-    ids=["False", "0", "empty-str", "str", "tuple", "bytes", "object"],
+    [None, False, 0, "", "no", (), b"", object()],
+    ids=["None", "False", "0", "empty-str", "str", "tuple", "bytes", "object"],
 )
 def test_trust_must_not_answer_with_a_refusal_value(keys, answer):
-    """C1 finding 8: a predicate-style ``trust`` that returns False refused nothing.
+    """C1 finding 8 and round-14 C1 finding 2: only exactly ``True`` accepts.
 
-    The callable accepts by returning ``None`` (the raise-to-refuse style) or exactly ``True``;
-    any other value, a False above all, is a refusal, as ``tlswire``'s authenticators treat theirs.
+    A predicate-style ``trust`` that returns False refused nothing (finding 8), and a lookup-shaped
+    one (``anchors.get(issuer)``, ``next(..., None)``) answers ``None`` for "not found" (round-14
+    finding 2, which reverses round 13's "None or True"). Every value but ``True`` is a refusal, as
+    ``tlswire``'s authenticators treat theirs; a callable that means to accept returns ``True``, and
+    one that means to refuse raises or returns anything else.
     """
     ca_key, leaf_key = keys["p256"], keys["p384"]
     leaf = make_certificate(leaf_key, ca_key, "device-1", "ca")
@@ -435,7 +440,6 @@ def test_trust_must_not_answer_with_a_refusal_value(keys, answer):
     with pytest.raises(ProtectionError, match="not trusted"):
         verify_with_extra_certs(signed, lambda _certificate, _chain: answer)
     assert verify_with_extra_certs(signed, lambda _certificate, _chain: True).scheme == "ecdsa"
-    assert verify_with_extra_certs(signed, lambda _certificate, _chain: None).scheme == "ecdsa"
 
 
 def with_sender_kid(msg, kid):

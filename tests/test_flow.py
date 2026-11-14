@@ -175,6 +175,44 @@ def test_poll_request_and_response_bodies():
     assert ex.receive(done) is ExchangeState.NEEDS_CONFIRM
 
 
+def test_c1_finding_5_a_huge_checkafter_is_the_librarys_error_not_an_overflow():
+    """Round-14 C1 finding 5: 10**400 leaked OverflowError and 10**30 parked the exchange forever.
+
+    RFC 9810 sec. 5.3.22 item 3 says the checkAfter "can vary greatly" and names no ceiling (offline
+    transfer and RA approval are its own examples), so the bound is policy: 30 days by default, and
+    the constructor's ``max_check_after`` for a caller that really waits longer.
+    """
+    for huge in (10**400, 10**30, flow.DEFAULT_MAX_CHECK_AFTER + 1):
+        ex = IrCrExchange("ir", request_header())
+        ex.request_sent()
+        ex.receive(reply("ip", cert_rep(3)), now=1000.0)
+        ex.poll_sent(sender_nonce=b"\x05" * 16, now=1000.0)
+        huge_rep = reply(
+            "pollRep", poll_rep_content([PollEntry(0, huge)]), recip_nonce=b"\x05" * 16
+        )
+        with pytest.raises(ExchangeError, match="checkAfter"):
+            ex.receive(huge_rep, now=1000.0)
+        assert ex.state is ExchangeState.AWAITING_RESPONSE  # the refusal changed nothing
+        assert ex.check_after is None
+    # the cap itself is accepted, and a caller can raise it
+    ex = IrCrExchange("ir", request_header())
+    ex.request_sent()
+    ex.receive(reply("ip", cert_rep(3)), now=1000.0)
+    ex.poll_sent(sender_nonce=b"\x05" * 16, now=1000.0)
+    at_cap = poll_rep_content([PollEntry(0, flow.DEFAULT_MAX_CHECK_AFTER)])
+    assert ex.receive(reply("pollRep", at_cap, recip_nonce=b"\x05" * 16), now=1000.0)
+    assert ex.check_after == flow.DEFAULT_MAX_CHECK_AFTER
+    patient = IrCrExchange("ir", request_header(), max_check_after=10**9)
+    patient.request_sent()
+    patient.receive(reply("ip", cert_rep(3)), now=1000.0)
+    patient.poll_sent(sender_nonce=b"\x05" * 16, now=1000.0)
+    long_wait = poll_rep_content([PollEntry(0, 10**9)])
+    patient.receive(reply("pollRep", long_wait, recip_nonce=b"\x05" * 16), now=1000.0)
+    assert patient.check_after == 10**9
+    with pytest.raises(ValueError, match="max_check_after"):
+        IrCrExchange("ir", request_header(), max_check_after=-1)
+
+
 def test_error_with_status_waiting_starts_polling_for_the_whole_response():
     """RFC 9810 sec. 5.3.21 para 4 and sec. 5.3.22 item 1: the pollReq then names -1."""
     ex = IrCrExchange("cr", request_header())

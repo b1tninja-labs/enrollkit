@@ -444,6 +444,38 @@ def test_a_message_cannot_make_the_verifier_spend_millions_of_iterations():
     verify_protection(protected, b"secret", max_iterations=3000)
 
 
+def test_c1_finding_4_the_default_iteration_limit_is_one_hundred_thousand():
+    """Round-14 C1 finding 4: at 1,000,000 an unauthenticated PBM or PBMAC1 cost 0.4 to 0.6 s.
+
+    Basis: RFC 9045 sec. 4.3 asks for "typically at least 10,000" (and allows less for generated
+    secrets), RFC 8018 sec. 4.2 quotes FIPS SP 800-132's "minimum iteration count of 1,000 is
+    recommended"; 100,000 is ten times the RFC 9045 figure and measured 0.05 s, where the old
+    1,000,000 measured 0.45 to 0.58 s. A peer that follows SP 800-132's 10,000,000 for critical
+    keys is accepted when the caller raises ``max_iterations``.
+    """
+    from enrollkit import protection
+
+    assert protection.DEFAULT_VERIFY_ITERATIONS == 100_000
+    request = _request()
+    for count, ok in ((100_000, True), (100_001, False), (1_000_000, False)):
+        param = Pbmac1Parameter(b"saltsalt", count, 32, HMAC_SHA256, HMAC_SHA256)
+        pbmac1 = _with_algorithm(request, pbmac1_algorithm_identifier(param), b"\x00" * 32)[1]
+        pbm = pbm_algorithm_identifier(PbmParameter(b"saltsalt", SHA256, count, HMAC_SHA256))
+        pbm_raw = _with_algorithm(request, pbm, b"\x00" * 32)[1]
+        for raw in (pbmac1, pbm_raw):
+            if ok:  # past the policy, the wrong MAC is the only thing left to refuse
+                with pytest.raises(ProtectionError, match="does not verify"):
+                    verify_protection(parse(raw), b"secret")
+            else:
+                with pytest.raises(ProtectionError, match="iterationCount"):
+                    verify_protection(parse(raw), b"secret")
+    # the caller who accepts a heavier peer says so
+    heavy = Pbmac1Parameter(b"saltsalt", 1_000_000, 32, HMAC_SHA256, HMAC_SHA256)
+    heavy_raw = _with_algorithm(request, pbmac1_algorithm_identifier(heavy), b"\x00" * 32)[1]
+    with pytest.raises(ProtectionError, match="does not verify"):
+        verify_protection(parse(heavy_raw), b"secret", max_iterations=1_000_000)
+
+
 # --- the BIT STRING unused-bits octet (round 11 review C, finding 5) -----------------------------
 
 

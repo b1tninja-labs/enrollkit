@@ -7,6 +7,10 @@ The format follows Keep a Changelog, and this project adheres to Semantic Versio
 Nothing yet. This repository is a shell: the public surface exists as typed stubs that raise
 `NotImplementedError`, and [ROADMAP.md](ROADMAP.md) lists what has to happen first.
 
+### Security
+
+- Round-14 C1 findings 2 to 5: `verify_with_extra_certs` accepts a `trust` callable only when it returns exactly `True` (round 13 let `None` accept); an unknown `protectionAlg` is `ProtectionError`, never `NotImplementedError`; `verify_protection` accepts at most 100,000 PBM or PBMAC1 iterations by default (was 1,000,000); `IrCrExchange` refuses a pollRep `checkAfter` above `max_check_after` (30 days by default) with `ExchangeError`.
+
 ### Added
 
 - `messages.parse_header()`, `check_transaction_echo()` and `is_null_dn()`: PKIHeader parsing to RFC 9810 sec. 5.1.1, on asn1core.
