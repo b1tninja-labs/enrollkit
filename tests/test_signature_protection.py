@@ -48,7 +48,7 @@ HASHES = {"sha256": hashes.SHA256, "sha384": hashes.SHA384, "sha512": hashes.SHA
 def request():
     return build_cr(
         REQUEST,
-        "device-ref-1",
+        "device-1",
         "Example CA",
         transaction_id=bytes(range(16)),
         sender_nonce=bytes(range(16, 32)),
@@ -385,3 +385,30 @@ def test_verify_with_extra_certs_needs_a_certificate_that_may_sign(keys):
     assert verify_with_extra_certs(ok, accept).scheme == "ecdsa"
     with pytest.raises(ProtectionError, match="no protection certificate"):
         verify_with_extra_certs(sign_protection(request(), leaf_key, hash_name="sha384"), accept)
+
+
+def test_sender_must_match_the_subject_of_the_protection_certificate(keys):
+    """RFC 9483 sec. 3.5: with signature protection the sender MUST match the certificate subject.
+
+    Without the check any enrolled device could sign a message that names another sender.
+    """
+    ca_key, leaf_key = keys["p256"], keys["p384"]
+    leaf = make_certificate(leaf_key, ca_key, "device-1", "ca")
+    imposter = build_cr(REQUEST, "device-2", "Example CA", transaction_id=bytes(range(16)))
+    signed = sign_protection(imposter, leaf_key, hash_name="sha384", extra_certs=[leaf])
+    with pytest.raises(ProtectionError, match="sender"):
+        verify_with_extra_certs(signed, accept)
+    # the caller can opt out, for a deployment that names its senders some other way
+    assert verify_with_extra_certs(signed, accept, require_sender_match=False).scheme == "ecdsa"
+    # a sender that is not a directoryName cannot match a subject
+    header = build_header(
+        pvno=CMP_2000,
+        sender=_der.context(2, b"device-1", constructed=False),  # dNSName
+        recipient=imposter.header.recipient,
+        message_time=None,
+        transaction_id=bytes(range(16)),
+    )
+    dns = parse(_der.sequence(header, imposter.body_raw))
+    signed_dns = sign_protection(dns, leaf_key, hash_name="sha384", extra_certs=[leaf])
+    with pytest.raises(ProtectionError, match="sender"):
+        verify_with_extra_certs(signed_dns, accept)

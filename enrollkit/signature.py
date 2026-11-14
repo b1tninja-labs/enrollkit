@@ -92,6 +92,7 @@ _CURVES = {
 }
 _KEY_USAGE = "2.5.29.15"
 _SEQUENCE = 16
+_DIRECTORY_NAME = 4
 _CONTEXT = TagClass.context
 
 
@@ -398,6 +399,14 @@ def verify_signature_protection(
     return algorithm
 
 
+def _sender_is_subject(sender: bytes, subject: asn1core.Name) -> bool:
+    """Whether ``sender`` (a GeneralName TLV) is the directoryName ``subject``."""
+    node, _ = decode(sender, der=False)
+    if node.tag.tag_class is not _CONTEXT or node.tag.number != _DIRECTORY_NAME:
+        return False
+    return asn1core.parse_name(node.children[0]) == subject
+
+
 def protection_certificate(msg: PkiMessage) -> bytes:
     """The CMP protection certificate: the first certificate of ``extraCerts`` (RFC 9483 sec. 3.3).
 
@@ -415,6 +424,7 @@ def verify_with_extra_certs(
     trust: Callable[[bytes, tuple[bytes, ...]], None],
     *,
     policy: Policy | None = None,
+    require_sender_match: bool = True,
 ) -> SigningAlgorithm:
     """Verify signature protection with the protection certificate carried in ``extraCerts``.
 
@@ -424,7 +434,12 @@ def verify_with_extra_certs(
     certificate is never trusted for being included); it returns when it accepts and raises
     anything to refuse, which this function turns into ``ProtectionError`` without touching the
     signature. Then the keyUsage extension, when the certificate has one, must assert
-    digitalSignature (the same section), and the signature is checked under the certificate's key.
+    digitalSignature (the same section), the header's ``sender`` must be a directoryName equal to
+    the certificate's subject (RFC 9483 sec. 3.5: "the sender field MUST match the subject of the
+    CMP protection certificate"; a Name comparison under RFC 5280 sec. 7.1, so a sender that is
+    not a directoryName never matches), and the signature is checked under the certificate's key.
+    ``require_sender_match=False`` skips only the sender check, for a deployment that binds the
+    sender some other way; the ``trust`` callable never sees the message, so by itself it cannot.
     ``pkix`` is the library that does the path validation; this one does not depend on it.
 
     Raises:
@@ -442,6 +457,10 @@ def verify_with_extra_certs(
         usage = parsed.extension(_KEY_USAGE)
         if usage is not None and not parse_key_usage(usage.value).digital_signature:
             raise ProtectionError("the protection certificate's keyUsage lacks digitalSignature")
+        if require_sender_match and not _sender_is_subject(msg.header.sender, parsed.subject):
+            raise ProtectionError(
+                "the header's sender is not the subject of the protection certificate (RFC 9483 sec. 3.5)"
+            )
     except (Asn1Error, ValueError) as error:
         raise ProtectionError(f"the protection certificate cannot be read: {error}") from error
     return verify_signature_protection(msg, parsed.subject_public_key_info, policy=policy)

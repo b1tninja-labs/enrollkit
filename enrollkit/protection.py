@@ -63,6 +63,10 @@ MIN_ITERATIONS = 100  # RFC 4211 sec. 4.4, kept by RFC 9045 sec. 4.3: "MUST be a
 # Policy bound, not protocol: the iterationCount is attacker-supplied on receipt, and an
 # unbounded loop is a denial of service.
 MAX_ITERATIONS = 10_000_000
+# What ``verify_protection`` accepts from a header by default. A verifier that obeys the header's
+# count lets any sender make it spend that much CPU before a single bit is authenticated (PBM at
+# 2,000,000 iterations measured 2.2 s), so the caller passes ``max_iterations`` for more.
+DEFAULT_VERIFY_ITERATIONS = 1_000_000
 _SALT_ADVISED = 8  # RFC 4211 sec. 4.4: the salt SHOULD be at least 8 octets
 
 _SHA256_OID = "2.16.840.1.101.3.4.2.1"  # RFC 9045 sec. 4.2: the MUST one-way function
@@ -360,6 +364,11 @@ def gmac_verify(key: bytes, parameter: GmacParameter, data: bytes, value: bytes)
 ID_PBMAC1 = "1.2.840.113549.1.5.14"
 _ID_PBKDF2 = "1.2.840.113549.1.5.12"
 _PBMAC1_ITEMS = 2
+MIN_PBMAC1_KEY_LENGTH = 16
+"""The shortest PBKDF2 keyLength ``verify_protection`` accepts by default: 128 bits of HMAC key."""
+MAX_PBMAC1_KEY_LENGTH = 1024
+"""The longest keyLength this library derives. A header's keyLength is unauthenticated, so it is
+bounded: ``hashlib.pbkdf2_hmac`` raises OverflowError from 2**31 and allocates what it is asked."""
 _PBKDF2_PRF_DEFAULT = "1.2.840.113549.2.7"  # algid-hmacWithSHA1, the DEFAULT of PBKDF2-params.prf
 _HMAC_HASH = {
     "1.2.840.113549.2.7": "sha1",
@@ -392,8 +401,8 @@ class Pbmac1Parameter:
             raise PbmError("PBMAC1 here takes HMAC (id-hmacWithSHAn) for the PRF and the MAC")
         if not 1 <= self.iterations <= MAX_ITERATIONS:
             raise PbmError(f"iterationCount {self.iterations} is outside 1..{MAX_ITERATIONS}")
-        if self.key_length < 1:
-            raise PbmError("keyLength is 1..MAX")
+        if not 1 <= self.key_length <= MAX_PBMAC1_KEY_LENGTH:
+            raise PbmError(f"keyLength {self.key_length} is outside 1..{MAX_PBMAC1_KEY_LENGTH}")
         if not self.salt:
             raise PbmError("the PBKDF2 salt is empty")
 
@@ -582,7 +591,44 @@ def protect(
     return parse(_der.sequence(*parts))
 
 
-def verify_protection(msg: PkiMessage, secret: bytes, *, rule: str = KEY_RFC9810) -> None:
+def _check_shared_secret_policy(
+    parameter: PbmParameter | Pbmac1Parameter | GmacParameter,
+    *,
+    key_length: int | None,
+    min_key_length: int,
+    max_iterations: int,
+) -> None:
+    """Refuse parameters the unauthenticated header chose that a verifier should not obey."""
+    if isinstance(parameter, GmacParameter):
+        return
+    if parameter.iterations > max_iterations:
+        raise ProtectionError(
+            f"iterationCount {parameter.iterations} is above the verifier's limit of {max_iterations}"
+        )
+    if not isinstance(parameter, Pbmac1Parameter):
+        return
+    # RFC 9579 sec. 5 (written for PKCS #12; RFC 8018 leaves keyLength OPTIONAL) says the key
+    # length SHOULD be the HMAC output size. The header must not choose a weaker key: a one octet
+    # key is found in 256 tries, so the length is the MAC's output size or the caller's own figure.
+    expected = (
+        key_length if key_length is not None else hashlib.new(_HMAC_HASH[parameter.mac]).digest_size
+    )
+    if parameter.key_length != expected or parameter.key_length < min_key_length:
+        raise ProtectionError(
+            f"PBMAC1 keyLength {parameter.key_length} is not the {expected} octets this verifier "
+            f"requires (and never below {min_key_length})"
+        )
+
+
+def verify_protection(
+    msg: PkiMessage,
+    secret: bytes,
+    *,
+    rule: str = KEY_RFC9810,
+    pbmac1_key_length: int | None = None,
+    min_key_length: int = MIN_PBMAC1_KEY_LENGTH,
+    max_iterations: int = DEFAULT_VERIFY_ITERATIONS,
+) -> None:
     """Check a message's shared-secret protection, RFC 9810 sec. 5.1.3.1; return if it verifies.
 
     The MAC is recomputed over the ``ProtectedPart`` made of the header and body bytes that
@@ -593,9 +639,18 @@ def verify_protection(msg: PkiMessage, secret: bytes, *, rule: str = KEY_RFC9810
     A signature algorithm raises ``NotImplementedError`` (row ``protection.signature``), never a
     silent pass. This does not judge the rest of the header; ``messages.check_header_9483`` does.
 
+    The salt, count and key length are read from the header before anything is authenticated, so
+    they are policy here and not the sender's choice. A PBMAC1 ``keyLength`` must equal
+    ``pbmac1_key_length`` if the caller gives one, else the output size of the HMAC named as the
+    message authentication scheme (RFC 9579 sec. 5), and is refused below ``min_key_length``
+    (16 octets) either way. An ``iterationCount`` above ``max_iterations`` (1,000,000 by default;
+    PBM at 2,000,000 takes 2.2 s) is refused without computing anything.
+
     Raises:
         ProtectionError: no protection, a mismatch between protection and protectionAlg, an
-            algorithm outside the shared-secret set, parameters outside policy, or a wrong MAC.
+            algorithm outside the shared-secret set, parameters outside policy (the iteration
+            count above ``max_iterations``, a PBMAC1 keyLength other than the one required or
+            below ``min_key_length``), or a wrong MAC.
         NotImplementedError: a signature-based protectionAlg.
     """
     algorithm = msg.header.protection_alg
@@ -608,6 +663,12 @@ def verify_protection(msg: PkiMessage, secret: bytes, *, rule: str = KEY_RFC9810
     if algorithm is None:
         raise ProtectionError("protection is present but protectionAlg is missing (sec. 5.1.1)")
     parameter = _read_shared_secret_algorithm(algorithm)
+    _check_shared_secret_policy(
+        parameter,
+        key_length=pbmac1_key_length,
+        min_key_length=min_key_length,
+        max_iterations=max_iterations,
+    )
     data = msg.protected_part
     if isinstance(parameter, PbmParameter):
         ok = pbm_verify(secret, parameter, data, msg.protection, rule=rule)

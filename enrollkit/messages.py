@@ -630,6 +630,10 @@ def parse(raw: bytes) -> PkiMessage:
             protection = item.children[0].payload
             if item.children[0].tag.number != _BIT_STRING or not protection:
                 raise MessageError("protection must be a non-empty BIT STRING")
+            if protection[0] != 0:
+                raise MessageError(
+                    "protection BIT STRING has unused bits, a MAC or signature is whole octets"
+                )
         elif item.tag.number == 1 and not extra:
             if len(item.children) != 1 or item.children[0].tag.number != _SEQUENCE:
                 raise MessageError("extraCerts must wrap one SEQUENCE")

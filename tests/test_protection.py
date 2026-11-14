@@ -16,7 +16,8 @@ import pathlib
 
 import pytest
 
-from enrollkit.messages import parse
+from enrollkit import _der
+from enrollkit.messages import MessageError, build_cr, parse
 from enrollkit.protection import (
     ID_AES128_GMAC,
     ID_AES256_GMAC,
@@ -26,6 +27,7 @@ from enrollkit.protection import (
     Pbmac1Parameter,
     PbmError,
     PbmParameter,
+    ProtectionError,
     gmac_algorithm_identifier,
     gmac_mac,
     gmac_verify,
@@ -37,10 +39,12 @@ from enrollkit.protection import (
     pbmac1_key,
     pbmac1_mac,
     pbmac1_verify,
+    protect,
     protected_part,
     read_gmac_algorithm,
     read_pbm_algorithm,
     read_pbmac1_algorithm,
+    verify_protection,
 )
 
 SHA1 = "1.3.14.3.2.26"
@@ -320,3 +324,135 @@ def test_pbm_with_aes_gmac_as_the_mac():
         PbmParameter(b"saltsalt", SHA256, 500, HMAC_SHA256, mac_nonce=GMAC_NONCE)
     with pytest.raises(ValueError, match="rule"):
         pbm_key(b"pw", parameter, rule="other")
+
+
+# --- hostile protectionAlg parameters (round 11 review C, finding 1) ---------------------------
+#
+# The salt, iteration count and key length of a shared-secret MAC all arrive in the unauthenticated
+# header, so a verifier that obeys them lets the sender choose how hard the key is to guess.
+
+CR_BODY = bytes([0x30, 2, 5, 0])
+
+
+def _request():
+    return build_cr(CR_BODY, "client", None, transaction_id=bytes(16), sender_nonce=bytes(16))
+
+
+def _with_algorithm(msg, algorithm, protection):
+    """The message with ``algorithm`` as its protectionAlg and ``protection`` as the MAC value."""
+    from enrollkit.messages import build_header
+
+    h = msg.header
+    header = build_header(
+        pvno=h.pvno,
+        sender=h.sender,
+        recipient=h.recipient,
+        message_time=h.message_time,
+        protection_alg=algorithm,
+        sender_kid=h.sender_kid,
+        recip_kid=h.recip_kid,
+        transaction_id=h.transaction_id,
+        sender_nonce=h.sender_nonce,
+        recip_nonce=h.recip_nonce,
+        free_text=h.free_text,
+        general_info=h.general_info,
+    )
+    return header, _der.sequence(header, msg.body_raw, _der.context(0, _der.bit_string(protection)))
+
+
+def _raw_pbmac1(salt, iterations, key_length, prf=HMAC_SHA256, mac=HMAC_SHA256):
+    """A PBMAC1 protectionAlg written by hand, so that values the dataclass refuses can be sent."""
+    kdf_params = _der.sequence(
+        _der.octet_string(salt),
+        _der.integer(iterations),
+        _der.integer(key_length),
+        _der.sequence(_der.oid(prf), _der.null()),
+    )
+    kdf = _der.sequence(_der.oid("1.2.840.113549.1.5.12"), kdf_params)
+    scheme = _der.sequence(_der.oid(mac), _der.null())
+    return _der.sequence(_der.oid(ID_PBMAC1), _der.sequence(kdf, scheme))
+
+
+def test_pbmac1_one_octet_key_cannot_be_forged_without_the_secret():
+    """A one octet keyLength from the header makes the HMAC key one of 256 values: refuse it."""
+    secret = b"correct horse battery staple, never known to the attacker"
+    algorithm = _raw_pbmac1(b"saltsalt", 1000, 1)
+    request = _request()
+    forged_accepted = []
+    for guess in range(256):
+        header, _ = _with_algorithm(request, algorithm, b"\x00")
+        mac = hmac.new(bytes([guess]), _der.sequence(header, request.body_raw), "sha256").digest()
+        _, raw = _with_algorithm(request, algorithm, mac)
+        try:
+            verify_protection(parse(raw), secret)
+        except ProtectionError:
+            continue
+        forged_accepted.append(guess)
+    assert forged_accepted == []
+
+
+@pytest.mark.parametrize("key_length", [1, 8, 15])
+def test_pbmac1_key_below_the_minimum_is_refused_even_when_the_caller_names_it(key_length):
+    secret = b"shared secret"
+    param = Pbmac1Parameter(b"saltsalt", 1000, key_length, HMAC_SHA256, HMAC_SHA256)
+    protected = protect(_request(), secret, parameter=param)
+    with pytest.raises(ProtectionError, match="keyLength"):
+        verify_protection(protected, secret, pbmac1_key_length=key_length)
+
+
+def test_pbmac1_key_length_must_be_the_mac_output_size_or_the_callers_choice():
+    secret = b"shared secret"
+    request = _request()
+    full = Pbmac1Parameter(b"saltsalt", 1000, 32, HMAC_SHA256, HMAC_SHA256)
+    verify_protection(protect(request, secret, parameter=full), secret)  # HMAC-SHA256: 32 octets
+    short = Pbmac1Parameter(b"saltsalt", 1000, 16, HMAC_SHA256, HMAC_SHA256)
+    protected = protect(request, secret, parameter=short)
+    with pytest.raises(ProtectionError, match="keyLength"):
+        verify_protection(protected, secret)  # 16 is not what the default requires
+    verify_protection(protected, secret, pbmac1_key_length=16)  # the caller set it
+    with pytest.raises(ProtectionError, match="keyLength"):
+        verify_protection(protect(request, secret, parameter=full), secret, pbmac1_key_length=16)
+
+
+@pytest.mark.parametrize("key_length", [2**31, 2**40, 2**20])
+def test_pbmac1_huge_key_length_is_a_protection_error_and_costs_nothing(key_length):
+    """2**31 once raised OverflowError out of verify_protection; 2**20 allocated a megabyte."""
+    with pytest.raises(PbmError):
+        Pbmac1Parameter(b"saltsalt", 1000, key_length, HMAC_SHA256, HMAC_SHA256)
+    algorithm = _raw_pbmac1(b"saltsalt", 1000, key_length)
+    _, raw = _with_algorithm(_request(), algorithm, b"\x00" * 32)
+    with pytest.raises(ProtectionError):
+        verify_protection(parse(raw), b"secret")
+
+
+def test_a_message_cannot_make_the_verifier_spend_millions_of_iterations():
+    """A PBM of 2,000,000 iterations took 2.2 s; the header's count is bounded by the caller."""
+    request = _request()
+    pbmac1 = _raw_pbmac1(b"saltsalt", 5_000_000, 32)
+    _, raw = _with_algorithm(request, pbmac1, b"\x00" * 32)
+    with pytest.raises(ProtectionError, match="iterationCount"):
+        verify_protection(parse(raw), b"secret")
+    pbm = pbm_algorithm_identifier(PbmParameter(b"saltsalt", SHA256, 5_000_000, HMAC_SHA256))
+    _, raw = _with_algorithm(request, pbm, b"\x00" * 32)
+    with pytest.raises(ProtectionError, match="iterationCount"):
+        verify_protection(parse(raw), b"secret")
+    # the caller who really wants a large count says so
+    param = Pbmac1Parameter(b"saltsalt", 3000, 32, HMAC_SHA256, HMAC_SHA256)
+    protected = protect(request, b"secret", parameter=param)
+    with pytest.raises(ProtectionError, match="iterationCount"):
+        verify_protection(protected, b"secret", max_iterations=2000)
+    verify_protection(protected, b"secret", max_iterations=3000)
+
+
+# --- the BIT STRING unused-bits octet (round 11 review C, finding 5) -----------------------------
+
+
+def test_protection_bit_string_with_unused_bits_is_refused():
+    secret = b"shared secret"
+    protected = protect(_request(), secret)
+    mac = protected.protection
+    assert mac is not None
+    bits = _der.tlv(_der.Tag(3, False), b"\x01" + mac)  # claims one unused bit
+    raw = _der.sequence(protected.header_raw, protected.body_raw, _der.context(0, bits))
+    with pytest.raises(MessageError, match="unused"):
+        parse(raw)
